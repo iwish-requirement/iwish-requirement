@@ -4,6 +4,8 @@ import { getBusinessUserFromRequest } from "../../../../lib/serverAuth";
 import { ensureHasPermission } from "../../../../lib/serverPermissions";
 import { resolveStatsScopeForUser } from "../../../../lib/statScope";
 import { ANONYMOUS_SCORER_LABEL, canViewScorerIdentity } from "../../../../lib/scoreAnonymity";
+import { getStatisticsPeriod } from "../../../../lib/businessDateRange";
+import { fetchAllSupabaseRows } from "../../../../lib/supabasePagination";
 
 
 export const runtime = "edge";
@@ -59,7 +61,10 @@ export async function GET(req: NextRequest) {
 
     const url = new URL(req.url);
     const targetUserIdParam = url.searchParams.get("targetUserId");
-    const periodParam = url.searchParams.get("period");
+    const timeFilter = getStatisticsPeriod(url.searchParams);
+    if (!timeFilter) {
+      return NextResponse.json({ error: "invalid_statistics_period" }, { status: 400 });
+    }
     const scopeResult = resolveStatsScopeForUser(authResult.user, url.searchParams.get("departmentId"));
     if (scopeResult.errorResponse) {
       return scopeResult.errorResponse;
@@ -74,30 +79,20 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    let query = supabaseAdmin
-      .from("score_records")
-      .select("id, task_id, scorer_id, target_user_id, department_id, period, scores, comment, created_at")
-      .eq("target_user_id", targetUserId)
-      .order("created_at", { ascending: false });
+    const records = await fetchAllSupabaseRows<RawScoreRecordRow>((from, to) => {
+      let query = supabaseAdmin
+        .from("score_records")
+        .select("id, task_id, scorer_id, target_user_id, department_id, period, scores, comment, created_at")
+        .eq("target_user_id", targetUserId);
 
-    if (periodParam && periodParam.trim()) {
-      query = query.eq("period", periodParam.trim());
-    }
-    if (departmentId !== null) {
-      query = query.eq("department_id", departmentId);
-    }
-
-    const { data: rows, error } = await query.returns<RawScoreRecordRow[]>();
-
-    if (error) {
-      console.error("[api/scores/user-detail] load records error", error);
-      return NextResponse.json(
-        { error: "failed_to_load_records", detail: error.message },
-        { status: 500 },
-      );
-    }
-
-    const records = rows ?? [];
+      if (timeFilter.isDateRange || url.searchParams.get("period")?.trim()) {
+        query = query.gte("period", timeFilter.firstPeriod).lte("period", timeFilter.lastPeriod);
+      }
+      if (departmentId !== null) {
+        query = query.eq("department_id", departmentId);
+      }
+      return query.order("created_at", { ascending: false }).order("id", { ascending: false }).range(from, to);
+    });
     if (!records.length) {
       return NextResponse.json({ items: [] as ScoreDetailItem[] });
     }

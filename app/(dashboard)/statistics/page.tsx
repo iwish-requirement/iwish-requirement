@@ -18,6 +18,11 @@ import {
 } from "recharts";
 import { Download } from "lucide-react";
 import { authorizedFetch } from "../../../lib/authFetch";
+import {
+  getCurrentBusinessPeriod,
+  getStatisticsPeriod,
+  shiftBusinessPeriod,
+} from "../../../lib/businessDateRange";
 import { loadClientBusinessUser, type ClientBusinessUser } from "../../../lib/clientBusinessUser";
 import DynamicFieldStatisticsSection from "./DynamicFieldStatisticsSection";
 
@@ -157,39 +162,19 @@ const EMPTY_MEMBER_STATS_META: DepartmentMemberStatsMeta = {
   },
 };
 
-function getPeriodOptions(): { current: string; previous: string } {
-  const now = new Date();
-  const year = now.getFullYear();
-  const monthIndex = now.getMonth();
+const PERIOD_OPTIONS = [
+  { mode: "previous", label: "上个月" },
+  { mode: "current", label: "本月" },
+  { mode: "month", label: "自定义月份" },
+  { mode: "range", label: "自定义日期范围" },
+] as const;
 
-  const currentDate = new Date(year, monthIndex, 1);
-  const previousDate = new Date(year, monthIndex - 1, 1);
+type PeriodMode = (typeof PERIOD_OPTIONS)[number]["mode"];
+const DATE_INPUT_CLASS = "px-3 py-2 text-sm rounded-lg border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500";
 
-  const format = (d: Date) => {
-    const y = d.getFullYear();
-    const m = `${d.getMonth() + 1}`.padStart(2, "0");
-    return `${y}-${m}`;
-  };
-
-  return {
-    current: format(currentDate),
-    previous: format(previousDate),
-  };
-}
-
-function formatPeriodTitle(period: string | null): string {
-  if (!period) {
-    return "本月 评分概览";
-  }
-
-  const match = /^(\d{4})-(\d{2})$/.exec(period.trim());
-  if (!match) {
-    return "本月 评分概览";
-  }
-
-  const year = match[1];
-  const month = match[2].replace(/^0/, "");
-  return `${year}年${month}月 评分概览`;
+function formatMonth(period: string): string {
+  const [year, month] = period.split("-");
+  return `${year}年${Number(month)}月`;
 }
 
 export default function StatsPage() {
@@ -199,8 +184,56 @@ export default function StatsPage() {
   const [loadingScores, setLoadingScores] = useState(false);
   const [errorScores, setErrorScores] = useState<string | null>(null);
 
-  const { current: currentPeriod, previous: previousPeriod } = getPeriodOptions();
-  const [selectedPeriod, setSelectedPeriod] = useState<string>(previousPeriod);
+  const currentPeriod = getCurrentBusinessPeriod();
+  const previousPeriod = shiftBusinessPeriod(currentPeriod, -1);
+  const [selection, setSelection] = useState<{ mode: PeriodMode; query: string }>(() => ({
+    mode: "previous",
+    query: new URLSearchParams({ period: previousPeriod }).toString(),
+  }));
+  const [editMode, setEditMode] = useState<"month" | "range" | null>(null);
+  const [customMonth, setCustomMonth] = useState(previousPeriod);
+  const [dateFrom, setDateFrom] = useState(`${previousPeriod}-01`);
+  const [dateTo, setDateTo] = useState(() => getStatisticsPeriod(new URLSearchParams(selection.query))!.dateTo);
+  const [periodError, setPeriodError] = useState("");
+  const periodQuery = selection.query;
+  const timeFilter = getStatisticsPeriod(new URLSearchParams(periodQuery))!;
+  const { firstPeriod, lastPeriod, isDateRange } = timeFilter;
+  const titleText = isDateRange
+    ? `${timeFilter.dateFrom} 至 ${timeFilter.dateTo}（北京时间）`
+    : formatMonth(lastPeriod);
+  const scorePeriodLabel = firstPeriod === lastPeriod
+    ? formatMonth(firstPeriod)
+    : `${formatMonth(firstPeriod)}至${formatMonth(lastPeriod)}`;
+
+  function choosePeriod(mode: PeriodMode) {
+    setPeriodError("");
+    if (mode === "current" || mode === "previous") {
+      const period = mode === "current" ? currentPeriod : previousPeriod;
+      setSelection({ mode, query: new URLSearchParams({ period }).toString() });
+      setEditMode(null);
+    } else {
+      setEditMode((openMode) => openMode === mode ? null : mode);
+    }
+  }
+
+  function applyCustomPeriod(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editMode) {
+      return;
+    }
+    const params = editMode === "month"
+      ? new URLSearchParams({ period: customMonth })
+      : new URLSearchParams({ dateFrom, dateTo });
+    if ((editMode === "month" && !customMonth) || !getStatisticsPeriod(params)) {
+      setPeriodError(editMode === "month"
+        ? "请选择有效月份。"
+        : "请选择有效的起止日期，结束日期须等于或晚于开始日期。");
+      return;
+    }
+    setPeriodError("");
+    setSelection({ mode: editMode, query: params.toString() });
+    setEditMode(null);
+  }
 
   const [overviewMetrics, setOverviewMetrics] = useState<OverviewMetrics | null>(null);
   const [departmentShare, setDepartmentShare] = useState<DepartmentShareItem[]>([]);
@@ -321,10 +354,7 @@ export default function StatsPage() {
       try {
         setLoadingScores(true);
         setErrorScores(null);
-        const params = new URLSearchParams();
-        if (selectedPeriod) {
-          params.set("period", selectedPeriod);
-        }
+        const params = new URLSearchParams(periodQuery);
         if (selectedDeptId && selectedDeptId !== "all") {
           params.set("departmentId", selectedDeptId);
         }
@@ -333,7 +363,10 @@ export default function StatsPage() {
         if (!res.ok) {
           const text = await res.text();
           console.error("load score statistics error", text);
-          setErrorScores("加载评分统计失败，请稍后重试");
+          if (!cancelled) {
+            setErrorScores("加载评分统计失败，请稍后重试");
+            setScoreStats([]);
+          }
           return;
         }
         const json = (await res.json()) as { items?: ScoreUserStat[] };
@@ -344,6 +377,7 @@ export default function StatsPage() {
         console.error("load score statistics error", e);
         if (!cancelled) {
           setErrorScores("加载评分统计失败，请检查网络后重试");
+          setScoreStats([]);
         }
       } finally {
         if (!cancelled) {
@@ -357,9 +391,7 @@ export default function StatsPage() {
     return () => {
       cancelled = true;
     };
-  }, [currentUserLoaded, scoreFeatureEnabled, scoreFeatureReady, selectedDeptId, selectedPeriod]);
-
-  const titleText = formatPeriodTitle(selectedPeriod);
+  }, [currentUserLoaded, scoreFeatureEnabled, scoreFeatureReady, selectedDeptId, periodQuery]);
 
   useEffect(() => {
     let cancelled = false;
@@ -372,11 +404,9 @@ export default function StatsPage() {
       try {
         setLoadingOverview(true);
         setErrorOverview(null);
+        setOverviewMetrics(null);
 
-        const params = new URLSearchParams();
-        if (selectedPeriod) {
-          params.set("period", selectedPeriod);
-        }
+        const params = new URLSearchParams(periodQuery);
         if (selectedDeptId && selectedDeptId !== "all") {
           params.set("departmentId", selectedDeptId);
         }
@@ -445,7 +475,7 @@ export default function StatsPage() {
     return () => {
       cancelled = true;
     };
-  }, [currentUserLoaded, selectedDeptId, selectedPeriod]);
+  }, [currentUserLoaded, selectedDeptId, periodQuery]);
 
 
   useEffect(() => {
@@ -464,11 +494,8 @@ export default function StatsPage() {
         setLoadingMembers(true);
         setErrorMembers(null);
         setMemberStatsMeta(null);
-        const params = new URLSearchParams();
+        const params = new URLSearchParams(periodQuery);
         params.set("departmentId", selectedDeptId);
-        if (selectedPeriod) {
-          params.set("period", selectedPeriod);
-        }
         const qs = params.toString();
         const url = `/api/demands/stats/members?${qs}`;
         const res = await authorizedFetch(url);
@@ -509,21 +536,7 @@ export default function StatsPage() {
     return () => {
       cancelled = true;
     };
-  }, [currentUserLoaded, selectedDeptId, selectedPeriod]);
-
-  const filteredStats = React.useMemo(
-    () => {
-      if (selectedDeptId === "all") {
-        return scoreStats;
-      }
-      const targetDept = departments.find((dept) => String(dept.id) === selectedDeptId);
-      if (!targetDept) {
-        return scoreStats;
-      }
-      return scoreStats.filter((item) => item.departmentName === targetDept.name);
-    },
-    [scoreStats, selectedDeptId, departments],
-  );
+  }, [currentUserLoaded, selectedDeptId, periodQuery]);
 
   const handleOpenUserDetail = async (item: ScoreUserStat) => {
     setDetailOpen(true);
@@ -537,11 +550,8 @@ export default function StatsPage() {
     });
 
     try {
-      const params = new URLSearchParams();
+      const params = new URLSearchParams(periodQuery);
       params.set("targetUserId", String(item.targetUserId));
-      if (selectedPeriod) {
-        params.set("period", selectedPeriod);
-      }
       if (selectedDeptId && selectedDeptId !== "all") {
         params.set("departmentId", selectedDeptId);
       }
@@ -570,7 +580,7 @@ export default function StatsPage() {
 
         <div>
           <h1 className="text-3xl font-bold text-slate-900">数据统计</h1>
-          <p className="mt-1 text-sm text-slate-500">{titleText}</p>
+          <p className="mt-1 text-sm text-slate-500" aria-live="polite">{titleText}</p>
         </div>
         <button className="w-full sm:w-auto flex items-center justify-center gap-2 bg-white border border-slate-300 text-slate-700 px-5 py-2.5 rounded-xl text-sm font-bold hover:bg-slate-50 transition-colors shadow-sm">
           <Download className="w-4 h-4" />
@@ -582,29 +592,23 @@ export default function StatsPage() {
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-4">
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <span className="text-slate-500">统计周期：</span>
-            <div className="inline-flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setSelectedPeriod(previousPeriod)}
-                className={`px-3 py-1.5 rounded-full border transition-colors ${
-                  selectedPeriod === previousPeriod
-                    ? "bg-blue-600 text-white border-blue-600"
-                    : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-                }`}
-              >
-                上个月
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedPeriod(currentPeriod)}
-                className={`px-3 py-1.5 rounded-full border transition-colors ${
-                  selectedPeriod === currentPeriod
-                    ? "bg-blue-600 text-white border-blue-600"
-                    : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-                }`}
-              >
-                本月
-              </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {PERIOD_OPTIONS.map(({ mode, label }) => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={selection.mode === mode}
+                  aria-expanded={mode === "month" || mode === "range" ? editMode === mode : undefined}
+                  onClick={() => choosePeriod(mode)}
+                  className={`px-3 py-1.5 rounded-full border transition-colors ${
+                    selection.mode === mode
+                      ? "bg-blue-600 text-white border-blue-600"
+                      : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
           </div>
           <div className="flex items-center gap-2 text-xs">
@@ -628,21 +632,69 @@ export default function StatsPage() {
           </div>
         </div>
 
+        {editMode && (
+          <form
+            onSubmit={applyCustomPeriod}
+            noValidate
+            className="mb-4 rounded-xl border border-slate-200 bg-slate-50 p-3 sm:p-4"
+          >
+            <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+              {editMode === "month" ? (
+                <label className="flex flex-col gap-1 text-xs text-slate-600">
+                  统计月份
+                  <input
+                    type="month"
+                    value={customMonth}
+                    onChange={(event) => setCustomMonth(event.target.value)}
+                    className={DATE_INPUT_CLASS}
+                  />
+                </label>
+              ) : (
+                <>
+                  <label className="flex flex-col gap-1 text-xs text-slate-600">
+                    开始日期
+                    <input
+                      type="date"
+                      value={dateFrom}
+                      onChange={(event) => setDateFrom(event.target.value)}
+                      className={DATE_INPUT_CLASS}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-xs text-slate-600">
+                    结束日期
+                    <input
+                      type="date"
+                      value={dateTo}
+                      min={dateFrom || undefined}
+                      onChange={(event) => setDateTo(event.target.value)}
+                      className={DATE_INPUT_CLASS}
+                    />
+                  </label>
+                </>
+              )}
+              <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700">
+                应用
+              </button>
+            </div>
+            {periodError && <p role="alert" className="mt-2 text-xs text-rose-600">{periodError}</p>}
+          </form>
+        )}
+
         {errorOverview && (
           <div className="mb-3 text-xs text-rose-600 bg-rose-50 border border-rose-100 px-3 py-2 rounded-lg">
             {errorOverview}
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4" aria-busy={loadingOverview}>
           <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
-            <div className="text-xs text-slate-500 mb-1">新增需求数（提交月）</div>
+            <div className="text-xs text-slate-500 mb-1">新增需求数（按提交日期）</div>
             <div className="text-2xl font-bold text-slate-900">
               {overviewMetrics ? overviewMetrics.demandsCreated : "--"}
             </div>
           </div>
           <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
-            <div className="text-xs text-slate-500 mb-1">已完成需求数（完成月）</div>
+            <div className="text-xs text-slate-500 mb-1">已完成需求数（按完成日期）</div>
             <div className="text-2xl font-bold text-emerald-600">
               {overviewMetrics ? overviewMetrics.demandsCompleted : "--"}
             </div>
@@ -690,7 +742,12 @@ export default function StatsPage() {
         </div>
       </div>
 
-      <DynamicFieldStatisticsSection selectedDeptId={selectedDeptId} selectedPeriod={selectedPeriod} />
+      <DynamicFieldStatisticsSection
+        key={periodQuery}
+        selectedDeptId={selectedDeptId}
+        initialDateFrom={timeFilter.dateFrom}
+        initialDateTo={timeFilter.dateTo}
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
         {[
@@ -774,9 +831,9 @@ export default function StatsPage() {
 
 
         <div className="bg-white p-6 md:p-8 rounded-2xl border border-slate-200 shadow-sm">
-          <h3 className="text-xl font-bold text-slate-900 mb-2">半年需求趋势</h3>
+          <h3 className="text-xl font-bold text-slate-900 mb-2">{isDateRange ? "所选日期范围内的需求趋势" : "半年需求趋势"}</h3>
           <p className="text-xs text-slate-500 mb-4">
-            最近六个月内，每月新增需求数与完成数的对比，帮助判断整体交付节奏是否稳定。
+            {isDateRange ? "按月展示所选日期内新增和完成的需求数。" : "截至所选月份的近六个月新增和完成需求数。"}
           </p>
           <div className="h-80 flex items-center justify-center">
             {trendData.length === 0 ? (
@@ -884,12 +941,16 @@ export default function StatsPage() {
               <h3 className="text-xl font-bold text-slate-900">部门成员统计</h3>
               {memberStatsMeta && (
                 <div className="mt-1 space-y-1 text-xs text-slate-500">
-                  <p>工作量归属：{memberStatsMeta.monthBasisLabel}</p>
+                  <p>
+                    工作量归属：{isDateRange
+                      ? memberStatsMeta.monthBasisLabel.replace("月份", "日期")
+                      : memberStatsMeta.monthBasisLabel}
+                  </p>
                   {memberStatsMeta.monthBasis === "scheduled" &&
                     (memberStatsMeta.monthSourceCounts?.created_fallback ?? 0) > 0 && (
                       <p className="text-amber-700">
                         {(memberStatsMeta.monthSourceCounts?.created_fallback ?? 0)} 条需求缺少有效排期，
-                        已按提交月份兼容统计；其余 {(memberStatsMeta.monthSourceCounts?.scheduled ?? 0)} 条按排期月份统计。
+                        已按提交日期统计，其余 {(memberStatsMeta.monthSourceCounts?.scheduled ?? 0)} 条按排期日期统计。
                       </p>
                     )}
                 </div>
@@ -1028,7 +1089,7 @@ export default function StatsPage() {
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between mb-3">
           <h3 className="text-xl font-bold text-slate-900">评分统计（按被评分人平均分）</h3>
           <p className="text-xs text-slate-500">
-            当前评分视图与上方选择的统计周期和范围保持一致，用于从被评分人的视角补充团队整体交付感知。
+            服务月份 {scorePeriodLabel}{isDateRange && "（包含所选日期涉及的整月评分）"}
           </p>
         </div>
 
@@ -1041,7 +1102,7 @@ export default function StatsPage() {
 
         {loadingScores ? (
           <div className="p-4 text-sm text-slate-400">正在加载评分统计...</div>
-        ) : filteredStats.length === 0 ? (
+        ) : scoreStats.length === 0 ? (
           <div className="p-4 text-sm text-slate-400">暂时没有符合当前筛选条件的评分数据</div>
         ) : (
           <div className="overflow-x-auto">
@@ -1055,7 +1116,7 @@ export default function StatsPage() {
                 </tr>
               </thead>
               <tbody>
-                {filteredStats.map((item) => (
+                {scoreStats.map((item) => (
                   <tr
                     key={item.targetUserId}
                     className="border-b border-slate-50 last:border-0 hover:bg-slate-50 cursor-pointer"
@@ -1103,7 +1164,7 @@ export default function StatsPage() {
                 <p className="mt-1 text-xs text-slate-500 flex flex-wrap gap-2">
                   {detailUser?.departmentName && <span>{detailUser.departmentName}</span>}
                   {detailUser?.email && <span className="text-slate-400">· {detailUser.email}</span>}
-                  {selectedPeriod && <span className="text-slate-400">· {selectedPeriod} 评分周期</span>}
+                  <span className="text-slate-400">· {scorePeriodLabel} 评分周期</span>
                 </p>
               </div>
               <button
@@ -1165,11 +1226,10 @@ export default function StatsPage() {
                         {record.comment}
                       </p>
                     )}
-                    {record.createdAt && (
-                      <div className="mt-2 text-[10px] text-slate-400">
-                        提交时间：{record.createdAt}
-                      </div>
-                    )}
+                    <div className="mt-2 flex flex-wrap gap-2 text-[10px] text-slate-500">
+                      <span>服务月份 {formatMonth(record.period)}</span>
+                      {record.createdAt && <span>提交时间 {record.createdAt}</span>}
+                    </div>
                   </div>
                 ))}
               </div>

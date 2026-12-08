@@ -15,7 +15,7 @@ import {
   type StatsMonthSource,
   type StatsMonthBasis,
 } from "../../../../../lib/statMonthBasis";
-import { getBusinessMonthRange, getCurrentBusinessPeriod } from "../../../../../lib/businessDateRange";
+import { getStatisticsPeriod } from "../../../../../lib/businessDateRange";
 import { chunkValues, fetchAllSupabaseRows } from "../../../../../lib/supabasePagination";
 
 
@@ -142,18 +142,6 @@ function buildMemberStatsMeta(
   };
 }
 
-function getPeriodFromQuery(url: URL): string {
-  const periodParam = url.searchParams.get("period");
-  if (periodParam && /^\d{4}-\d{2}$/.test(periodParam.trim())) {
-    return periodParam.trim();
-  }
-  return getCurrentBusinessPeriod();
-}
-
-function getPeriodRange(period: string): { start: string; end: string } {
-  return getBusinessMonthRange(period);
-}
-
 export async function GET(req: NextRequest) {
   try {
     const authResult = await getBusinessUserFromRequest(req);
@@ -167,8 +155,11 @@ export async function GET(req: NextRequest) {
 
 
     const url = new URL(req.url);
-    const period = getPeriodFromQuery(url);
-    const { start, end } = getPeriodRange(period);
+    const timeFilter = getStatisticsPeriod(url.searchParams);
+    if (!timeFilter) {
+      return NextResponse.json({ error: "invalid_statistics_period" }, { status: 400 });
+    }
+    const { start, end, firstPeriod, lastPeriod } = timeFilter;
 
     const scopeResult = resolveStatsScopeForUser(authResult.user, url.searchParams.get("departmentId"), {
       requireDepartment: true,
@@ -210,7 +201,8 @@ export async function GET(req: NextRequest) {
         supabaseAdmin
           .from("score_records")
           .select("id, target_user_id, scores, period, department_id")
-          .eq("period", period)
+          .gte("period", firstPeriod)
+          .lte("period", lastPeriod)
           .eq("department_id", departmentId)
           .order("id")
           .range(from, to),

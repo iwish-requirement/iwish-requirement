@@ -32,15 +32,17 @@ function formatTickLabel(value: string | number): string {
 
 interface DynamicFieldStatisticsSectionProps {
   selectedDeptId: string;
-  selectedPeriod: string | null;
+  initialDateFrom: string;
+  initialDateTo: string;
 }
 
 export default function DynamicFieldStatisticsSection({
   selectedDeptId,
-  selectedPeriod,
+  initialDateFrom,
+  initialDateTo,
 }: DynamicFieldStatisticsSectionProps) {
-  const [createdFrom, setCreatedFrom] = useState<string>("");
-  const [createdTo, setCreatedTo] = useState<string>("");
+  const [createdFrom, setCreatedFrom] = useState(initialDateFrom);
+  const [createdTo, setCreatedTo] = useState(initialDateTo);
   const [stats, setStats] = useState<DepartmentDynamicFieldStats | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -48,37 +50,13 @@ export default function DynamicFieldStatisticsSection({
 
 
   useEffect(() => {
-    if (!selectedPeriod) {
-      setCreatedFrom("");
-      setCreatedTo("");
-      return;
-    }
-
-    const parts = selectedPeriod.split("-");
-    if (parts.length !== 2) {
-      return;
-    }
-
-    const year = Number(parts[0]);
-    const month = Number(parts[1]);
-    if (!year || !month) {
-      return;
-    }
-
-    const firstDay = new Date(year, month - 1, 1);
-    const lastDay = new Date(year, month, 0);
-    const formatDate = (date: Date) => date.toISOString().slice(0, 10);
-
-    setCreatedFrom(formatDate(firstDay));
-    setCreatedTo(formatDate(lastDay));
-  }, [selectedPeriod]);
-
-  useEffect(() => {
     const controller = new AbortController();
 
     const loadStats = async () => {
       if (!selectedDeptId || selectedDeptId === "all") {
         setStats(null);
+        setLoading(false);
+        setError(null);
         return;
       }
 
@@ -96,14 +74,17 @@ export default function DynamicFieldStatisticsSection({
         const qs = params.toString();
         const url = `/api/demands/stats/dynamic${qs ? `?${qs}` : ""}`;
         const res = await authorizedFetch(url, { signal: controller.signal });
+        if (controller.signal.aborted) return;
         if (!res.ok) {
           const text = await res.text();
+          if (controller.signal.aborted) return;
           console.error("load dynamic field stats error", text);
           setError("加载部门字段统计失败，请稍后重试");
           setStats(null);
           return;
         }
         const json = (await res.json()) as DepartmentDynamicFieldStats;
+        if (controller.signal.aborted) return;
         setStats(json);
         if (json.fields && json.fields.length > 0) {
           setSelectedFieldId((prev) => prev || json.fields[0]?.fieldId || "");
@@ -111,11 +92,12 @@ export default function DynamicFieldStatisticsSection({
           setSelectedFieldId("");
         }
       } catch (e) {
+        if (controller.signal.aborted) return;
         console.error("load dynamic field stats error", e);
         setError("加载部门字段统计失败，请检查网络后重试");
         setStats(null);
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
 
