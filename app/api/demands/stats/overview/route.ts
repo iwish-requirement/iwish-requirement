@@ -7,8 +7,8 @@ import { resolveStatsScopeForUser } from "../../../../../lib/statScope";
 import {
   getBusinessMonthKeyFromTimestamp,
   getBusinessMonthRange,
-  getBusinessTrendMonths,
-  getCurrentBusinessPeriod,
+  getStatisticsPeriod,
+  getStatisticsTrendMonths,
 } from "../../../../../lib/businessDateRange";
 import { fetchAllSupabaseRows } from "../../../../../lib/supabasePagination";
 
@@ -50,6 +50,8 @@ interface BreakdownItem {
 interface OverviewResponseBody {
   scope: "company" | "department";
   period: string;
+  dateFrom?: string;
+  dateTo?: string;
   departmentId: number | null;
   departmentName?: string | null;
   metrics: OverviewMetrics;
@@ -60,22 +62,6 @@ interface OverviewResponseBody {
   creatorRanking: BreakdownItem[];
   projectRanking: BreakdownItem[];
   demandTypeDistribution: BreakdownItem[];
-}
-
-function getPeriodFromQuery(url: URL): string {
-  const periodParam = url.searchParams.get("period");
-  if (periodParam && /^\d{4}-\d{2}$/.test(periodParam.trim())) {
-    return periodParam.trim();
-  }
-  return getCurrentBusinessPeriod();
-}
-
-function getPeriodRange(period: string): { start: string; end: string } {
-  return getBusinessMonthRange(period);
-}
-
-function getTrendMonths(currentPeriod: string, count: number): string[] {
-  return getBusinessTrendMonths(currentPeriod, count);
 }
 
 function formatMonthLabel(period: string): string {
@@ -102,8 +88,11 @@ export async function GET(req: NextRequest) {
     }
 
     const url = new URL(req.url);
-    const period = getPeriodFromQuery(url);
-    const { start, end } = getPeriodRange(period);
+    const timeFilter = getStatisticsPeriod(url.searchParams);
+    if (!timeFilter) {
+      return NextResponse.json({ error: "invalid_statistics_period" }, { status: 400 });
+    }
+    const { start, end, firstPeriod, lastPeriod, isDateRange } = timeFilter;
 
     const scopeResult = resolveStatsScopeForUser(authResult.user, url.searchParams.get("departmentId"));
     if (scopeResult.errorResponse) {
@@ -124,8 +113,8 @@ export async function GET(req: NextRequest) {
     );
 
     const statusGroups = buildDemandStatusGroups(departmentStatusRows as { status_config?: unknown }[]);
-    const trendMonths = getTrendMonths(period, 6);
-    const trendStart = trendMonths.length > 0 ? getBusinessMonthRange(trendMonths[0]).start : start;
+    const trendMonths = getStatisticsTrendMonths(timeFilter);
+    const trendStart = isDateRange ? start : getBusinessMonthRange(trendMonths[0]).start;
 
     const demandsCreatedQuery = applyDepartmentFilter(
       supabaseAdmin
@@ -241,7 +230,8 @@ export async function GET(req: NextRequest) {
         supabaseAdmin
           .from("score_records")
           .select("id, scores, target_user_id")
-          .eq("period", period),
+          .gte("period", firstPeriod)
+          .lte("period", lastPeriod),
         departmentId,
       )
         .order("id", { ascending: true })
@@ -256,7 +246,8 @@ export async function GET(req: NextRequest) {
         supabaseAdmin
           .from("score_tasks")
           .select("id, status")
-          .eq("period", period),
+          .gte("period", firstPeriod)
+          .lte("period", lastPeriod),
         departmentId,
       )
         .order("id", { ascending: true })
@@ -511,7 +502,7 @@ export async function GET(req: NextRequest) {
     const trend: TrendPoint[] = trendMonths.map((month) => {
       const bucket = trendIndexMap.get(month) || { demands: 0, completed: 0 };
       return {
-        name: formatMonthLabel(month),
+        name: isDateRange ? month : formatMonthLabel(month),
         demands: bucket.demands,
         completed: bucket.completed,
       };
@@ -563,7 +554,8 @@ export async function GET(req: NextRequest) {
 
     const responseBody: OverviewResponseBody = {
       scope,
-      period,
+      period: lastPeriod,
+      ...(isDateRange ? { dateFrom: timeFilter.dateFrom, dateTo: timeFilter.dateTo } : {}),
       departmentId,
       departmentName: deptName,
       metrics: {

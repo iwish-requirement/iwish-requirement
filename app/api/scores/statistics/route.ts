@@ -3,6 +3,8 @@ import { supabaseAdmin } from "../../../../lib/supabaseAdmin";
 import { getBusinessUserFromRequest } from "../../../../lib/serverAuth";
 import { ensureHasPermission } from "../../../../lib/serverPermissions";
 import { resolveStatsScopeForUser } from "../../../../lib/statScope";
+import { getStatisticsPeriod } from "../../../../lib/businessDateRange";
+import { fetchAllSupabaseRows } from "../../../../lib/supabasePagination";
 
 
 export const runtime = "edge";
@@ -48,35 +50,29 @@ export async function GET(req: NextRequest) {
 
 
     const url = new URL(req.url);
-    const periodParam = url.searchParams.get("period");
+    const timeFilter = getStatisticsPeriod(url.searchParams);
+    if (!timeFilter) {
+      return NextResponse.json({ error: "invalid_statistics_period" }, { status: 400 });
+    }
     const scopeResult = resolveStatsScopeForUser(authResult.user, url.searchParams.get("departmentId"));
     if (scopeResult.errorResponse) {
       return scopeResult.errorResponse;
     }
     const departmentId = scopeResult.scope!.departmentId;
 
-    let query = supabaseAdmin
-      .from("score_records")
-      .select("target_user_id, department_id, period, scores");
+    const rows = await fetchAllSupabaseRows<ScoreRecordRow>((from, to) => {
+      let query = supabaseAdmin
+        .from("score_records")
+        .select("target_user_id, department_id, period, scores");
 
-    if (periodParam && periodParam.trim()) {
-      query = query.eq("period", periodParam.trim());
-    }
-    if (departmentId !== null) {
-      query = query.eq("department_id", departmentId);
-    }
-
-    const { data: records, error } = await query.returns<ScoreRecordRow[]>();
-
-    if (error) {
-      console.error("[api/scores/statistics] load records error", error);
-      return NextResponse.json(
-        { error: "failed_to_load_scores", detail: error.message },
-        { status: 500 },
-      );
-    }
-
-    const rows = records ?? [];
+      if (timeFilter.isDateRange || url.searchParams.get("period")?.trim()) {
+        query = query.gte("period", timeFilter.firstPeriod).lte("period", timeFilter.lastPeriod);
+      }
+      if (departmentId !== null) {
+        query = query.eq("department_id", departmentId);
+      }
+      return query.order("id").range(from, to);
+    });
     if (!rows.length) {
       return NextResponse.json({ items: [] as ScoreUserStat[] });
     }
@@ -155,8 +151,8 @@ export async function GET(req: NextRequest) {
 
     const departmentIds = Array.from(
       new Set(
-        (users ?? [])
-          .map((u) => u.department_id)
+        Array.from(aggregate.values())
+          .map((entry) => entry.departmentId)
           .filter((id): id is number => typeof id === "number" && id > 0),
       ),
     );

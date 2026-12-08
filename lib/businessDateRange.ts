@@ -11,6 +11,14 @@ export interface FromToIsoRange {
   to: string;
 }
 
+export interface StatisticsPeriod extends IsoRange {
+  dateFrom: string;
+  dateTo: string;
+  firstPeriod: string;
+  lastPeriod: string;
+  isDateRange: boolean;
+}
+
 function toUtcIsoFromBusinessParts(
   year: number,
   monthIndex: number,
@@ -20,10 +28,10 @@ function toUtcIsoFromBusinessParts(
   second = 0,
   millisecond = 0,
 ): string {
-  return new Date(
-    Date.UTC(year, monthIndex, day, hour, minute, second, millisecond) -
-      BUSINESS_TIME_ZONE_OFFSET_MINUTES * MINUTE_MS,
-  ).toISOString();
+  const date = new Date(0);
+  date.setUTCFullYear(year, monthIndex, day);
+  date.setUTCHours(hour, minute - BUSINESS_TIME_ZONE_OFFSET_MINUTES, second, millisecond);
+  return date.toISOString();
 }
 
 function parseDateInput(value: string | null | undefined): { year: number; monthIndex: number; day: number } | null {
@@ -37,7 +45,8 @@ function parseDateInput(value: string | null | undefined): { year: number; month
   const year = Number.parseInt(match[1], 10);
   const monthIndex = Number.parseInt(match[2], 10) - 1;
   const day = Number.parseInt(match[3], 10);
-  if (!Number.isFinite(year) || monthIndex < 0 || monthIndex > 11 || day < 1 || day > 31) {
+  const date = new Date(`${match[0]}T00:00:00Z`);
+  if (year === 0 || date.getUTCMonth() !== monthIndex || date.getUTCDate() !== day) {
     return null;
   }
   return { year, monthIndex, day };
@@ -53,7 +62,7 @@ function parsePeriod(value: string | null | undefined): { year: number; monthInd
   }
   const year = Number.parseInt(match[1], 10);
   const monthIndex = Number.parseInt(match[2], 10) - 1;
-  if (!Number.isFinite(year) || monthIndex < 0 || monthIndex > 11) {
+  if (year === 0 || monthIndex < 0 || monthIndex > 11) {
     return null;
   }
   return { year, monthIndex };
@@ -110,8 +119,9 @@ export function shiftBusinessPeriod(period: string, offsetMonths: number): strin
   if (!parsed) {
     return period;
   }
-  const shifted = new Date(Date.UTC(parsed.year, parsed.monthIndex + offsetMonths, 1));
-  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}`;
+  const shifted = new Date(0);
+  shifted.setUTCFullYear(parsed.year, parsed.monthIndex + offsetMonths, 1);
+  return `${String(shifted.getUTCFullYear()).padStart(4, "0")}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
 export function getBusinessTrendMonths(currentPeriod: string, count: number): string[] {
@@ -121,7 +131,10 @@ export function getBusinessTrendMonths(currentPeriod: string, count: number): st
   }
   const months: string[] = [];
   for (let i = count - 1; i >= 0; i -= 1) {
-    months.push(shiftBusinessPeriod(currentPeriod, -i));
+    const month = shiftBusinessPeriod(currentPeriod, -i);
+    if (parsePeriod(month)) {
+      months.push(month);
+    }
   }
   return months;
 }
@@ -135,5 +148,53 @@ export function getBusinessMonthKeyFromTimestamp(value: string | null | undefine
     return null;
   }
   const businessDate = new Date(time + BUSINESS_TIME_ZONE_OFFSET_MINUTES * MINUTE_MS);
-  return `${businessDate.getUTCFullYear()}-${String(businessDate.getUTCMonth() + 1).padStart(2, "0")}`;
+  return `${String(businessDate.getUTCFullYear()).padStart(4, "0")}-${String(businessDate.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+export function getStatisticsPeriod(params: URLSearchParams): StatisticsPeriod | null {
+  if (params.has("dateFrom") || params.has("dateTo")) {
+    const dateFrom = params.get("dateFrom")?.trim() ?? "";
+    const dateTo = params.get("dateTo")?.trim() ?? "";
+    const start = getBusinessDayStartIso(dateFrom);
+    const end = getBusinessDayEndExclusiveIso(dateTo);
+    if (!start || !end || dateFrom > dateTo) {
+      return null;
+    }
+    return {
+      dateFrom,
+      dateTo,
+      start,
+      end,
+      firstPeriod: dateFrom.slice(0, 7),
+      lastPeriod: dateTo.slice(0, 7),
+      isDateRange: true,
+    };
+  }
+
+  const period = params.get("period")?.trim() || getCurrentBusinessPeriod();
+  if (!parsePeriod(period)) {
+    return null;
+  }
+  const { start, end } = getBusinessMonthRange(period);
+  // Convert the instant before the exclusive bound back to its business calendar date.
+  const lastDay = new Date(Date.parse(end) + BUSINESS_TIME_ZONE_OFFSET_MINUTES * MINUTE_MS - 1);
+  return {
+    dateFrom: `${period}-01`,
+    dateTo: lastDay.toISOString().slice(0, 10),
+    start,
+    end,
+    firstPeriod: period,
+    lastPeriod: period,
+    isDateRange: false,
+  };
+}
+
+export function getStatisticsTrendMonths(period: StatisticsPeriod): string[] {
+  if (!period.isDateRange) {
+    return getBusinessTrendMonths(period.lastPeriod, 6);
+  }
+  const [startYear, startMonth] = period.firstPeriod.split("-").map(Number);
+  const [endYear, endMonth] = period.lastPeriod.split("-").map(Number);
+  const monthCount = (endYear - startYear) * 12 + endMonth - startMonth + 1;
+  return getBusinessTrendMonths(period.lastPeriod, monthCount);
 }
